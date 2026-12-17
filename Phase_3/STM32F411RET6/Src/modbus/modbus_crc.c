@@ -3,7 +3,7 @@
 uint16_t modbus_crc16(const uint8_t *data, size_t length) {
 	uint16_t crc = 0xFFFF;
 
-	if(data = NULL) return crc;
+	if(data == NULL) return crc;
 
 	for(size_t i = 0; i < length; i++) {
 		crc ^= (uint16_t)data[i];
