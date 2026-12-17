@@ -6,7 +6,7 @@
 
 static volatile uint8_t rx_buf[RX_SIZE];
 static volatile uint16_t rx_head, rx_tail;
-static volatile uint8_t rx_last_us;
+static volatile uint32_t rx_last_us;
 static volatile uint8_t rx_error;
 
 void RS485_Init(void) {
