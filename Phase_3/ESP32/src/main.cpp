@@ -2,6 +2,9 @@
 // Bước 2 (sau khi bước này chạy sạch): WiFi + SNTP + MQTT/TLS lấy dữ liệu từ g_latest.
 
 #include <Arduino.h>
+#include <WiFi.h>
+#include <PubSubClient.h>
+#include <ArduinoJson.h>
 #include "config.h"
 #include "modbus_master.h"
 #include "rs485.h"
@@ -26,7 +29,7 @@ static LinkState         g_link = LINK_DEGRADED;
 static SemaphoreHandle_t g_lock;
 
 // Thống kê lỗi theo loại (timeout = dây/nguồn/ID; crc = nhiễu/baud; exception = map sai)
-static uint32_t cnt_ok, cnt_timeout, cnt_crc, cnt_exc, cnt_other;
+static uint32_t cnt_ok, cnt_timeout, cnt_crc, cnt_exc, cnt_other, cnt_retry;
 
 static const char *link_name(LinkState s) {
   return s == LINK_ONLINE ? "online" : (s == LINK_DEGRADED ? "degraded" : "offline");
@@ -40,6 +43,7 @@ static mb_result_t read_regs(uint8_t fc, uint16_t start, uint16_t count, uint16_
 
   mb_result_t r = MB_TIMEOUT;
   for (int attempt = 0; attempt <= MB_RETRIES; attempt++) {
+    if (attempt > 0) cnt_retry++;      // mỗi retry = 1 request mất/hỏng trên đường đi hoặc response hỏng
     size_t n = 0;
     r = rs485_transact(req, req_len, resp, sizeof resp, &n,
                        mb_expected_read_len(count), MB_RESPONSE_TIMEOUT_MS);
@@ -112,21 +116,149 @@ static void modbus_task(void *) {
       g_latest = s;
       xSemaphoreGive(g_lock);
 
-      Serial.printf("[DATA] T=%.1fC H=%.1f%% L=%ulux smoke=%u%s status=0x%02X%s%s%s%s | up=%us crc=%u frm=%u rst=%u fw=0x%04X\n",
+      Serial.printf("[DATA] T=%.1fC H=%.1f%% L=%ulux smoke=%u%s status=0x%02X%s%s%s%s | up=%us crc=%u frm=%u rst=%u fw=0x%04X | ESP32: ok=%u retry=%u\n",
                     s.temperature_c, s.humidity_pct, s.light_lux, s.smoke_ppm,
                     s.smoke_ppm == SMOKE_SATURATED ? "(sat)" : "", s.status,
                     (s.status & ST_DHT_FAIL)    ? " DHT_FAIL"    : "",
                     (s.status & ST_BH1750_FAIL) ? " BH1750_FAIL" : "",
                     (s.status & ST_MQ2_WARMUP)  ? " MQ2_WARMUP"  : "",
                     (s.status & ST_MQ2_RANGE)   ? " MQ2_RANGE"   : "",
-                    (unsigned)s.uptime_s, s.crc_err, s.frame_err, s.reset_cause, s.fw_ver);
+                    (unsigned)s.uptime_s, s.crc_err, s.frame_err, s.reset_cause, s.fw_ver,
+                    (unsigned)cnt_ok, (unsigned)cnt_retry);
     } else {
       Serial.printf("[MB] poll failed: %s | ok=%u to=%u crc=%u exc=%u other=%u\n",
-                    mb_result_name(r), (unsigned)cnt_ok, (unsigned)cnt_timeout,
-                    (unsigned)cnt_crc, (unsigned)cnt_exc, (unsigned)cnt_other);
+              mb_result_name(r), (unsigned)cnt_ok, (unsigned)cnt_timeout, (unsigned)cnt_crc,
+              (unsigned)cnt_exc, (unsigned)cnt_other);
     }
 
     vTaskDelayUntil(&wake, pdMS_TO_TICKS(MB_POLL_PERIOD_MS));
+  }
+}
+
+static WiFiClient espClient;
+static PubSubClient mqtt(espClient);
+
+static void wifi_begin() {
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  Serial.printf("[WiFi] Connecting");
+
+  uint32_t start = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - start < 15000) {
+    Serial.print(".");
+    vTaskDelay(pdMS_TO_TICKS(500));
+  }
+
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.printf("\n[WiFi] Connected, IP: %s\n", WiFi.localIP().toString().c_str());
+  } else {
+    Serial.println("\n[WiFi] Connection failed");
+  }
+}
+
+static bool mqtt_connect() {
+  if(mqtt.connected()) return true;
+  Serial.println("[MQTT] Connecting...");
+
+  bool ok = mqtt.connect(
+    MQTT_CLIENT_ID,
+    MQTT_USER,
+    MQTT_PASSWORD
+  );
+
+  if (ok) {
+    Serial.println("[MQTT] Connected to Broker");
+  } else {
+    Serial.printf("[MQTT] Connection failed, rc=%d\n", mqtt.state());
+  }
+  return ok;
+}
+
+static void mqtt_publish_data() {
+  Measurements s;
+
+  xSemaphoreTake(g_lock, portMAX_DELAY);
+  s = g_latest;
+  xSemaphoreGive(g_lock);
+
+  if(!s.valid) return;
+
+  JsonDocument doc;
+  doc["device"] = MQTT_CLIENT_ID;
+  
+  doc["temperature_c"] = s.temperature_c;
+  doc["humidity_pct"] = s.humidity_pct;
+  doc["light_lux"] = s.light_lux;
+  doc["smoke_ppm"] = s.smoke_ppm; 
+
+  doc["status"] = s.status;
+
+  doc["uptime_s"] = s.uptime_s;
+  doc["crc_err"] = s.crc_err;
+  doc["frame_err"] = s.frame_err;
+  doc["reset_cause"] = s.reset_cause;
+  doc["fw_ver"] = s.fw_ver;
+
+  doc["data_age_ms"] = millis() - s.polled_ms;
+
+  char payload[384];
+  size_t n = serializeJson(doc, payload, sizeof(payload));
+
+  if(n == 0 || n >= sizeof(payload)) {
+    Serial.println("[MQTT] JSON serialization failed or truncated");
+    return;
+  }
+
+  bool ok = mqtt.publish(MQTT_TOPIC_TELEMETRY, payload, n);
+
+  if(ok) {
+    Serial.printf("[MQTT] Published telemetry: %s\n", payload);
+  } else {
+    Serial.println("[MQTT] Publish failed");
+  }
+}
+
+static void mqtt_task(void *) {
+  mqtt.setServer(MQTT_HOST, MQTT_PORT);
+  mqtt.setBufferSize(512); // Adjust buffer size if needed
+
+  wifi_begin();
+
+  uint32_t lastAttempt = 0;
+  uint32_t lastPublish = 0;
+  uint32_t lastWifiAttempt = 0;
+
+  for(;;) {
+    if(WiFi.status() != WL_CONNECTED) {
+      if(mqtt.connected()) {
+        mqtt.disconnect();
+      }
+
+      if(millis() - lastWifiAttempt > 10000) {
+        Serial.println("[WiFi] Reconnecting...");
+        wifi_begin();
+        lastWifiAttempt = millis();
+      }
+
+      vTaskDelay(pdMS_TO_TICKS(100));
+      continue;
+    }
+
+    if(!mqtt.connected()) {
+      if(millis() - lastAttempt > 5000) {
+        mqtt_connect();
+        lastAttempt = millis();
+      }
+    } else {
+      mqtt.loop();
+
+      if(millis() - lastPublish >= 1000) {
+        mqtt_publish_data();
+        lastPublish = millis();
+      }
+    }
+    
+    vTaskDelay(pdMS_TO_TICKS(20));
   }
 }
 
@@ -140,7 +272,23 @@ void setup() {
 
   g_lock = xSemaphoreCreateMutex();
   rs485_begin();
-  xTaskCreatePinnedToCore(modbus_task, "modbus", 4096, nullptr, 5, nullptr, 1);
+  xTaskCreatePinnedToCore(
+    modbus_task,
+    "modbus",
+    4096,
+    nullptr,
+    5,
+    nullptr,
+    1);
+  xTaskCreatePinnedToCore(
+    mqtt_task,
+    "mqtt",
+    6144,
+    nullptr,
+    2,
+    nullptr,
+    0
+  ); 
   Serial.println("gateway: modbus master started");
 }
 
