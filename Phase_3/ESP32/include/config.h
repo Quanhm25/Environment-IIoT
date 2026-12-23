@@ -31,3 +31,19 @@
 // ---- Link state ----
 #define LINK_OFFLINE_AFTER_FAILS 3   // số chu kỳ poll lỗi liên tiếp
 #define LINK_ONLINE_AFTER_OKS    2
+
+// ---- WiFi ----
+#define WIFI_SSID     "P2005"
+#define WIFI_PASSWORD "135797531"
+
+// ---- MQTT Broker ----
+#define MQTT_HOST "192.168.1.7"
+#define MQTT_PORT 1883
+
+#define MQTT_USER "telegraf"
+#define MQTT_PASSWORD "abc54321"
+
+#define MQTT_CLIENT_ID "IIoT_Gateway"
+
+// ---- MQTT Topics ----
+#define MQTT_TOPIC_TELEMETRY "iiot/gateway01/telemetry"
