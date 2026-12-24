@@ -33,11 +33,11 @@
 #define LINK_ONLINE_AFTER_OKS    2
 
 // ---- WiFi ----
-#define WIFI_SSID     "P2005"
-#define WIFI_PASSWORD "135797531"
+#define WIFI_SSID     ""
+#define WIFI_PASSWORD ""
 
 // ---- MQTT Broker ----
-#define MQTT_HOST "192.168.1.7"
+#define MQTT_HOST ""
 #define MQTT_PORT 1883
 
 #define MQTT_USER "telegraf"
